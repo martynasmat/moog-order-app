@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
 
 from gui.classification import Classification, STATUS_LABELS, load_system_prompt, order_conversations
 from gui.classification_widgets import ClassificationTask, ModelSelector, PromptEditor
+from gui.export import default_export_path, export_results
 from outlook_fetcher import fetch_emails
 from xlsx_parser import parse_xlsx
 
@@ -214,6 +215,8 @@ class MainWindow(QMainWindow):
         self.classification_worker = None
         self.results = []
         self.classifications = {}
+        self.source_path = None
+        self.model_name = None
         central = QWidget()
         self.setCentralWidget(central)
         layout = QVBoxLayout(central)
@@ -248,6 +251,9 @@ class MainWindow(QMainWindow):
         classification_controls.addWidget(self.edit_prompt_button)
         classification_controls.addWidget(self.classify_button)
         classification_controls.addWidget(self.cancel_classification_button)
+        self.export_button = QPushButton("Export to Excel")
+        self.export_button.clicked.connect(self.export_excel)
+        classification_controls.addWidget(self.export_button)
         layout.addLayout(classification_controls)
         self.classification_status = QLabel()
         self.classification_status.setTextFormat(Qt.TextFormat.PlainText)
@@ -314,6 +320,8 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Choose an Excel file", "Please select an existing .xlsx file.")
             return
         self.drop.filename.setText(Path(path).name)
+        self.source_path = path
+        self.model_name = None
         self.start_task(path)
 
     def finish_task(self):
@@ -332,6 +340,7 @@ class MainWindow(QMainWindow):
         self.classify_button.setEnabled(
             not busy and bool(self.model_selector.currentData()) and any(row["emails"] for row in self.results)
         )
+        self.export_button.setEnabled(not busy and bool(self.results))
         self.cancel_classification_button.setVisible(task is not None)
         self.cancel_classification_button.setEnabled(task is not None and not task.cancel_requested.is_set())
 
@@ -366,6 +375,7 @@ class MainWindow(QMainWindow):
         self.classification_worker.finished.connect(self.finish_classification)
         self.classification_worker.finished.connect(self.classification_worker.deleteLater)
         self.classifications = {}
+        self.model_name = Path(model_path).name
         for row in range(self.table.rowCount()):
             self.table.item(row, 2).setText("—")
         self.show_classification_status(f"Loading {Path(model_path).name}…")
@@ -403,6 +413,29 @@ class MainWindow(QMainWindow):
             self.show_classification_status(self.classification_worker.summary)
         self.classification_worker = None
         self.update_controls()
+
+    def export_excel(self):
+        if not self.results or self.worker is not None or self.classification_worker is not None:
+            return
+        suggested = default_export_path(self.source_path) if self.source_path else Path("statusai.xlsx")
+        path, _ = QFileDialog.getSaveFileName(self, "Export results", str(suggested), "Excel files (*.xlsx)")
+        if not path:
+            return
+        if Path(path).suffix.lower() != ".xlsx":
+            path += ".xlsx"
+        if self.source_path and Path(path).resolve() == Path(self.source_path).resolve():
+            QMessageBox.warning(self, "Choose another file", "Save the export as a new file, not over the source Excel file.")
+            return
+        try:
+            saved = export_results(path, self.results, self.classifications,
+                                   source_path=self.source_path, model_name=self.model_name)
+        except PermissionError:
+            QMessageBox.warning(self, "Could not save", "The file is open in Excel or read-only. Close it and try again.")
+            return
+        except OSError as error:
+            QMessageBox.warning(self, "Could not save", str(error))
+            return
+        self.show_classification_status(f"Exported {len(self.results)} rows to {saved.name}.")
 
     def show_error(self, message):
         QMessageBox.warning(self, "Scan failed", message)

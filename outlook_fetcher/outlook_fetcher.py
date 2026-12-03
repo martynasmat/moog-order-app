@@ -69,18 +69,10 @@ def _dasl(numbers):
     return "@SQL=" + " OR ".join(f"{p} LIKE '%{n}%'" for n in escaped for p in props)
 
 
-def _rows(folder, numbers):
-    """Yield candidate mail rows for the subject and body search."""
-    try:
-        table = folder.GetTable(_dasl(numbers))
-    except Exception:
-        # Some Outlook stores cannot filter on the body. Check each message in those folders.
-        try:
-            table = folder.GetTable()
-        except Exception:
-            return
-    if table is None:
-        return
+DASL_CHUNK = 20  # POs per Outlook query; one huge OR filter can be rejected by Outlook
+
+
+def _table_rows(table):
     try:
         for col in TABLE_COLUMNS:
             table.Columns.Add(col)
@@ -95,6 +87,33 @@ def _rows(folder, numbers):
                    row.Item("ReceivedTime"), row.Item("SenderEmailAddress") or "")
         except Exception:
             continue
+
+
+def _rows(folder, numbers):
+    """Yield candidate mail rows for the subject and body search.
+
+    The PO numbers are searched in small batches. Only if Outlook rejects the filter
+    for this folder is every message in it checked one by one (slow fallback).
+    """
+    seen = set()
+    tables = []
+    try:
+        for start in range(0, len(numbers), DASL_CHUNK):
+            tables.append(folder.GetTable(_dasl(numbers[start:start + DASL_CHUNK])))
+    except Exception:
+        # Some Outlook stores cannot filter on the body. Check each message in those folders.
+        try:
+            tables = [folder.GetTable()]
+        except Exception:
+            return
+    for table in tables:
+        if table is None:
+            continue
+        for row in _table_rows(table):
+            if row[0] in seen:
+                continue
+            seen.add(row[0])
+            yield row
 
 
 def list_mail_folders():
