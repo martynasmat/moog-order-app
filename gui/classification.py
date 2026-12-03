@@ -26,6 +26,50 @@ CLASSIFICATION_SCHEMA = {
 OUTPUT_FORMAT = "\n\nFor this classification, return a JSON object containing only the status field."
 
 
+_BANNER = re.compile(r"ZjQcmQRYFpfptBannerStart.*?ZjQcmQRYFpfptBannerEnd", re.S)
+_ANGLE_LINK = re.compile(r"\s*<(?:https?://|mailto:)[^>\s]*>\s*?", re.I)
+_DISCLAIMER = re.compile(r"intended recipient|strictly prohibited|confidential (?:business )?information"
+                         r"|confidentiality notice|unauthori[sz]ed (?:publication|use|disclosure)"
+                         r"|asmeninių duomenų|konfidencial", re.I)
+
+
+def _norm(text):
+    return re.sub(r"\W+", "", text).lower()
+
+
+def clean_body(text):
+    """Remove mail-gateway noise that carries no order information.
+
+    Quoted replies are kept on purpose: they can be the only copy of an older
+    message. Only banners, legal disclaimers, tracking links and blank space go.
+    """
+    if not text:
+        return ""
+    text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\u200c", "").replace("\xa0", " ")
+
+    # Proofpoint banner; Outlook also puts a preview of the message just before it.
+    parts = []
+    pos = 0
+    for match in _BANNER.finditer(text):
+        before = text[pos:match.start()]
+        preview_start = before.rstrip().rfind("\n\n")
+        preview = before[preview_start + 2:] if preview_start >= 0 else before
+        following = _norm(text[match.end():match.end() + 3000])
+        if preview.strip() and _norm(preview)[:60] and _norm(preview)[:60] in following:
+            before = before[:len(before) - len(preview)]
+        parts.append(before)
+        pos = match.end()
+    parts.append(text[pos:])
+    text = "".join(parts)
+
+    text = _ANGLE_LINK.sub("", text)
+    kept = [p for p in re.split(r"\n\s*\n", text) if not _DISCLAIMER.search(p)]
+    text = "\n\n".join(kept)
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
 @dataclass(frozen=True)
 class Classification:
     status: str
@@ -83,14 +127,16 @@ def classify_order(model, prompt, order):
             "sender": email["sender"],
             "received_at": email["received_at"],
             "subject": email["subject"],
-            "body": email["body"],
+            "body": clean_body(email["body"]),
         }
         for email in order["emails"]
     ]
     line = order.get("LINE")
+    # Messages first, target last: rows of the same PO then share a long identical prompt
+    # prefix, and llama.cpp reuses its evaluated tokens instead of reading the emails again.
     payload = {
-        "target": {"po": str(order["PO"]).strip(), "line": None if line is None else str(line).strip() or None},
         "messages": messages,
+        "target": {"po": str(order["PO"]).strip(), "line": None if line is None else str(line).strip() or None},
     }
     try:
         answer = model.create_chat_completion(
